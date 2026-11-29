@@ -3,11 +3,15 @@ import MarsGlobe, {
   type MarsGlobeHandle,
   type MarsViewMode,
 } from "./components/MarsGlobe";
+import MapTools, { type ClickedPoint } from "./components/MapTools";
 import SearchBar from "./components/SearchBar";
 import PlaceInfoPanel from "./components/PlaceInfoPanel";
 import { MARS_PLACES } from "./data/marsPlaces";
 import { MARS_IMAGERY_CREDIT } from "./services/marsImagery";
+import { getMolaElevation } from "./services/molaElevation";
+import { MAP_SHADE_EXAGGERATION, type MapLayerId } from "./services/molaMap2D";
 import { MOLA_RELIEF_STOPS, RELIEF_EXAGGERATION } from "./services/molaTerrain";
+import type { LatLon, MeasurePoint } from "./services/mapMeasure";
 import type { MarsPlace } from "./types/place";
 import "./App.css";
 
@@ -27,33 +31,93 @@ const LEGEND_GRADIENT =
     .join(", ") +
   ")";
 
+const MODE_BUTTONS: Array<{ mode: MarsViewMode; label: string }> = [
+  { mode: "globe", label: "Globe" },
+  { mode: "relief", label: "Relief MOLA" },
+  { mode: "map2d", label: "Carte 2D" },
+];
+
+const NO_POINTS: MeasurePoint[] = [];
+
 export default function App() {
   const globeRef = useRef<MarsGlobeHandle>(null);
+  const pointIdRef = useRef(1);
   const [selectedPlace, setSelectedPlace] = useState<MarsPlace | null>(null);
   const [viewMode, setViewMode] = useState<MarsViewMode>("globe");
-  const [modeLoading, setModeLoading] = useState(false);
+  const [pendingMode, setPendingMode] = useState<MarsViewMode | null>(null);
   const [modeError, setModeError] = useState<string | null>(null);
   const [zoomPercent, setZoomPercent] = useState(100);
+  const [mapLayer, setMapLayer] = useState<MapLayerId>("topo");
+  const [layerLoading, setLayerLoading] = useState(false);
+  const [measuring, setMeasuring] = useState(false);
+  const [path, setPath] = useState<MeasurePoint[]>([]);
+  const [cursor, setCursor] = useState<LatLon | null>(null);
+  const [clicked, setClicked] = useState<ClickedPoint | null>(null);
 
   async function changeMode(next: MarsViewMode) {
-    if (next === viewMode || modeLoading) return;
-    setModeLoading(true);
+    if (next === viewMode || pendingMode !== null) return;
+    setPendingMode(next);
     setModeError(null);
     try {
       await globeRef.current?.setMode(next);
       setViewMode(next);
+      // Entre la carte 2D et les modes 3D, on garde le lieu sélectionné en vue.
+      if ((next === "map2d" || viewMode === "map2d") && selectedPlace) {
+        globeRef.current?.flyToPlace(selectedPlace);
+      }
     } catch (error) {
       console.error("Changement de mode impossible :", error);
-      setModeError("Le relief MOLA n'a pas pu être chargé.");
+      setModeError("Ce mode n'a pas pu être chargé.");
     } finally {
-      setModeLoading(false);
+      setPendingMode(null);
     }
+  }
+
+  async function changeLayer(layer: MapLayerId) {
+    setMapLayer(layer);
+    setLayerLoading(true);
+    try {
+      await globeRef.current?.setMapLayer(layer);
+    } catch (error) {
+      console.error("Changement de couche impossible :", error);
+      setModeError("Cette couche n'a pas pu être chargée.");
+    } finally {
+      setLayerLoading(false);
+    }
+  }
+
+  function handleMapClick(point: LatLon) {
+    const id = measuring ? pointIdRef.current++ : null;
+    setClicked({ point, elevation: null, loading: true });
+    if (id !== null) {
+      setPath((previous) => [...previous, { id, ...point, elevation: null }]);
+    }
+    getMolaElevation(point.latitude, point.longitude)
+      .catch(() => null)
+      .then((elevation) => {
+        setClicked((current) =>
+          current && current.point === point
+            ? { point, elevation, loading: false }
+            : current,
+        );
+        if (id !== null) {
+          setPath((previous) =>
+            previous.map((item) => (item.id === id ? { ...item, elevation } : item)),
+          );
+        }
+      });
   }
 
   function goToPlace(place: MarsPlace) {
     setSelectedPlace(place);
     globeRef.current?.flyToPlace(place);
   }
+
+  const showLegend = viewMode === "relief" || (viewMode === "map2d" && mapLayer === "topo");
+  const legendNote =
+    viewMode === "relief"
+      ? "Relief exagéré ×" + RELIEF_EXAGGERATION + " pour la lisibilité."
+      : "Ombrage calculé, lumière du nord-ouest (relief ×" + MAP_SHADE_EXAGGERATION + ").";
 
   return (
     <div className="app">
@@ -63,6 +127,9 @@ export default function App() {
         selectedPlaceId={selectedPlace?.id ?? null}
         onSelectPlace={setSelectedPlace}
         onZoomChange={setZoomPercent}
+        onMapClick={handleMapClick}
+        onCursorMove={setCursor}
+        measurePoints={viewMode === "map2d" ? path : NO_POINTS}
       />
 
       <header className="top-bar">
@@ -75,6 +142,22 @@ export default function App() {
 
       {selectedPlace && (
         <PlaceInfoPanel place={selectedPlace} onClose={() => setSelectedPlace(null)} />
+      )}
+
+      {viewMode === "map2d" && (
+        <MapTools
+          layer={mapLayer}
+          layerLoading={layerLoading}
+          onLayerChange={changeLayer}
+          cursor={cursor}
+          clicked={clicked}
+          measuring={measuring}
+          onToggleMeasure={() => setMeasuring((value) => !value)}
+          path={path}
+          onRemovePoint={(id) => setPath((previous) => previous.filter((item) => item.id !== id))}
+          onUndo={() => setPath((previous) => previous.slice(0, -1))}
+          onClear={() => setPath([])}
+        />
       )}
 
       <div className="zoom-controls">
@@ -96,22 +179,17 @@ export default function App() {
       </div>
 
       <div className="mode-toggle">
-        <button
-          type="button"
-          className={viewMode === "globe" ? "is-active" : ""}
-          disabled={modeLoading}
-          onClick={() => changeMode("globe")}
-        >
-          Globe
-        </button>
-        <button
-          type="button"
-          className={viewMode === "relief" ? "is-active" : ""}
-          disabled={modeLoading}
-          onClick={() => changeMode("relief")}
-        >
-          {modeLoading ? "Chargement…" : "Relief MOLA"}
-        </button>
+        {MODE_BUTTONS.map(({ mode, label }) => (
+          <button
+            key={mode}
+            type="button"
+            className={viewMode === mode ? "is-active" : ""}
+            disabled={pendingMode !== null}
+            onClick={() => changeMode(mode)}
+          >
+            {pendingMode === mode ? "Chargement…" : label}
+          </button>
+        ))}
         {modeError && (
           <span role="alert" className="mode-toggle__error">
             {modeError}
@@ -119,7 +197,7 @@ export default function App() {
         )}
       </div>
 
-      {viewMode === "relief" && (
+      {showLegend && (
         <aside className="relief-legend" aria-label="Échelle d'altitude">
           <div className="relief-legend__title">Altitude (MOLA)</div>
           <div className="relief-legend__body">
@@ -132,9 +210,7 @@ export default function App() {
               ))}
             </div>
           </div>
-          <div className="relief-legend__note">
-            Relief exagéré ×{RELIEF_EXAGGERATION} pour la lisibilité.
-          </div>
+          <div className="relief-legend__note">{legendNote}</div>
         </aside>
       )}
 
