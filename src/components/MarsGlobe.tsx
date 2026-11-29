@@ -6,8 +6,14 @@ import {
 } from "react";
 import * as Cesium from "cesium";
 import type { MarsPlace } from "../types/place";
-import { MARS_ELLIPSOID } from "../services/marsImagery";
+import { MARS_ELLIPSOID, createMarsImageryProvider } from "../services/marsImagery";
 import { getMolaElevation } from "../services/molaElevation";
+import {
+  normalizeLongitude,
+  type LatLon,
+  type MeasurePoint,
+} from "../services/mapMeasure";
+import { renderMolaMapBlob, type MapLayerId } from "../services/molaMap2D";
 import {
   RELIEF_EXAGGERATION,
   createMolaReliefMaterial,
@@ -20,10 +26,16 @@ interface MarsGlobeProps {
   onSelectPlace: (place: MarsPlace | null) => void;
   /** Appelé quand le zoom change (100 = vue de départ). */
   onZoomChange?: (percent: number) => void;
+  /** Carte 2D : clic sur la carte (hors lieu). */
+  onMapClick?: (point: LatLon) => void;
+  /** Carte 2D : position du curseur (null quand il sort de la carte). */
+  onCursorMove?: (point: LatLon | null) => void;
+  /** Carte 2D : tracé de mesure à dessiner. */
+  measurePoints?: MeasurePoint[];
 }
 
-/** Les deux modes d'affichage : globe d'origine ou relief MOLA coloré. */
-export type MarsViewMode = "globe" | "relief";
+/** Les trois modes : globe d'origine, relief MOLA 3D coloré, carte plane 2D. */
+export type MarsViewMode = "globe" | "relief" | "map2d";
 
 /** Ce que le parent (App) peut demander au globe de faire. */
 export interface MarsGlobeHandle {
@@ -31,6 +43,7 @@ export interface MarsGlobeHandle {
   zoomIn: () => void;
   zoomOut: () => void;
   setMode: (mode: MarsViewMode) => Promise<void>;
+  setMapLayer: (layer: MapLayerId) => Promise<void>;
   resetView: () => void;
 }
 
@@ -40,26 +53,67 @@ const FLY_TO_HEIGHT = 400_000;
 /** Hauteur de la vue de départ (Mars entière, vue depuis l'espace). */
 const HOME_HEIGHT = 15_000_000;
 
+/** Largeur de Mars à l'équateur (m) : 100 % de zoom en 2D = le monde entier en largeur. */
+const WORLD_WIDTH = 2 * Math.PI * MARS_ELLIPSOID.maximumRadius;
+
+/** Fenêtre (en degrés) visée quand on arrive sur un lieu en carte 2D. */
+const FLY_TO_2D_HALF_LON = 8;
+const FLY_TO_2D_HALF_LAT = 5;
+
+function nextFrame(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+
+/** Largeur (en mètres) de la zone visible en mode 2D. */
+function frustumWidth(viewer: Cesium.Viewer): number {
+  const frustum = viewer.camera.frustum as unknown as Cesium.OrthographicOffCenterFrustum;
+  return (frustum.right ?? 0) - (frustum.left ?? 0);
+}
+
+function setGlobeMaterial(globe: Cesium.Globe, material: Cesium.Material | undefined) {
+  globe.material = material as Cesium.Material;
+}
+
 /**
- * Le globe 3D de Mars.
+ * Le globe 3D de Mars (et sa carte 2D).
  *
  * Ce composant est le seul endroit de l'app qui parle directement à
  * l'API Cesium. Le reste de l'application (recherche, panneau d'info)
  * ne manipule que des `MarsPlace` et des callbacks React.
  */
 const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
-  function MarsGlobe({ places, selectedPlaceId, onSelectPlace, onZoomChange }, ref) {
+  function MarsGlobe(
+    {
+      places,
+      selectedPlaceId,
+      onSelectPlace,
+      onZoomChange,
+      onMapClick,
+      onCursorMove,
+      measurePoints,
+    },
+    ref,
+  ) {
     const containerRef = useRef<HTMLDivElement>(null);
     const viewerRef = useRef<Cesium.Viewer | null>(null);
     const entitiesByPlaceId = useRef<Map<string, Cesium.Entity>>(new Map());
     const tilesetRef = useRef<Cesium.Cesium3DTileset | null>(null);
     const reliefGlobeRef = useRef<Cesium.Globe | null>(null);
+    const reliefMaterialRef = useRef<Cesium.Material | null>(null);
     const modeRef = useRef<MarsViewMode>("globe");
-    const onZoomChangeRef = useRef(onZoomChange);
-    onZoomChangeRef.current = onZoomChange;
+    const mapLayerRef = useRef<MapLayerId>("topo");
+    const mapLayersRef = useRef<Map<MapLayerId, Cesium.ImageryLayer>>(new Map());
+    const measureEntitiesRef = useRef<Cesium.Entity[]>([]);
     const elevationByPlaceId = useRef<Map<string, number>>(new Map());
 
-    /** Place chaque marqueur sur le relief affiché (mode relief) ou à 0 m (mode globe). */
+    const onZoomChangeRef = useRef(onZoomChange);
+    onZoomChangeRef.current = onZoomChange;
+    const onMapClickRef = useRef(onMapClick);
+    onMapClickRef.current = onMapClick;
+    const onCursorMoveRef = useRef(onCursorMove);
+    onCursorMoveRef.current = onCursorMove;
+
+    /** Place chaque marqueur sur le relief affiché (mode relief) ou à 0 m (autres modes). */
     async function applyMarkerHeights() {
       const relief = modeRef.current === "relief";
       for (const place of places) {
@@ -83,6 +137,121 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
             MARS_ELLIPSOID,
           ),
         );
+      }
+    }
+
+    /** Crée (une seule fois) le globe MOLA, partagé par le mode relief et la carte 2D. */
+    async function ensureGlobe(viewer: Cesium.Viewer): Promise<Cesium.Globe> {
+      const existing = reliefGlobeRef.current;
+      if (existing) return existing;
+      const provider = await createMolaTerrainProvider(MARS_ELLIPSOID);
+      if (viewer.isDestroyed()) {
+        throw new Error("Le globe a été fermé pendant le chargement.");
+      }
+      const again = reliefGlobeRef.current;
+      if (again) return again;
+      const globe = new Cesium.Globe(MARS_ELLIPSOID);
+      globe.terrainProvider = provider;
+      globe.baseColor = Cesium.Color.fromCssColorString("#9a8069");
+      globe.enableLighting = false;
+      const material = createMolaReliefMaterial(viewer.scene);
+      globe.material = material;
+      viewer.scene.globe = globe;
+      reliefMaterialRef.current = material;
+      reliefGlobeRef.current = globe;
+      return globe;
+    }
+
+    /** Crée (une seule fois) la couche de fond de carte demandée. */
+    async function ensureMapLayer(viewer: Cesium.Viewer, id: MapLayerId) {
+      const globe = await ensureGlobe(viewer);
+      if (mapLayersRef.current.has(id)) return;
+      let provider: Cesium.ImageryProvider;
+      if (id === "viking") {
+        provider = createMarsImageryProvider();
+      } else {
+        const blob = await renderMolaMapBlob(id);
+        const url = URL.createObjectURL(blob);
+        provider = await Cesium.SingleTileImageryProvider.fromUrl(url, {
+          rectangle: Cesium.Rectangle.MAX_VALUE,
+        });
+      }
+      if (viewer.isDestroyed() || mapLayersRef.current.has(id)) return;
+      const layer = globe.imageryLayers.addImageryProvider(provider);
+      layer.show = false;
+      mapLayersRef.current.set(id, layer);
+    }
+
+    function updateMapLayerVisibility() {
+      const in2D = modeRef.current === "map2d";
+      mapLayersRef.current.forEach((layer, id) => {
+        layer.show = in2D && id === mapLayerRef.current;
+      });
+    }
+
+    async function switchMode(mode: MarsViewMode) {
+      const viewer = viewerRef.current;
+      if (!viewer) return;
+      const previous = modeRef.current;
+      modeRef.current = mode;
+      try {
+        if (mode !== "globe") await ensureGlobe(viewer);
+      } catch (error) {
+        modeRef.current = previous;
+        throw error;
+      }
+      if (viewer.isDestroyed()) return;
+
+      const was2D = viewer.scene.mode === Cesium.SceneMode.SCENE2D;
+      const wants2D = mode === "map2d";
+
+      if (tilesetRef.current) {
+        tilesetRef.current.show = mode === "globe";
+      }
+      const globe = reliefGlobeRef.current;
+      if (globe) {
+        globe.show = mode !== "globe";
+        setGlobeMaterial(
+          globe,
+          mode === "relief" ? (reliefMaterialRef.current ?? undefined) : undefined,
+        );
+      }
+      viewer.scene.verticalExaggeration = mode === "relief" ? RELIEF_EXAGGERATION : 1;
+
+      if (wants2D && !was2D) {
+        viewer.scene.morphTo2D(0);
+      } else if (!wants2D && was2D) {
+        viewer.scene.morphTo3D(0);
+      }
+      if (wants2D !== was2D) {
+        await nextFrame();
+        await nextFrame();
+        if (viewer.isDestroyed()) return;
+      }
+
+      if (wants2D && !was2D) {
+        viewer.camera.setView({
+          destination: Cesium.Rectangle.fromDegrees(-180, -90, 180, 90),
+        });
+      } else if (!wants2D && was2D) {
+        viewer.camera.setView({
+          destination: Cesium.Cartesian3.fromDegrees(0, 0, HOME_HEIGHT, MARS_ELLIPSOID),
+        });
+      }
+
+      if (wants2D) {
+        try {
+          await ensureMapLayer(viewer, mapLayerRef.current);
+        } catch (error) {
+          console.error("Couche de carte impossible :", error);
+        }
+      }
+      updateMapLayerVisibility();
+
+      try {
+        await applyMarkerHeights();
+      } catch (error) {
+        console.error("Hauteur des marqueurs impossible :", error);
       }
     }
 
@@ -141,6 +310,18 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
         destination: Cesium.Cartesian3.fromDegrees(0, 0, HOME_HEIGHT, MARS_ELLIPSOID),
       });
 
+      // Convertit un point de l'écran en latitude/longitude sur Mars.
+      const pickPoint = (position: Cesium.Cartesian2): LatLon | null => {
+        const cartesian = viewer.camera.pickEllipsoid(position, MARS_ELLIPSOID);
+        if (!cartesian) return null;
+        const cartographic = Cesium.Cartographic.fromCartesian(cartesian, MARS_ELLIPSOID);
+        if (!cartographic) return null;
+        return {
+          latitude: Cesium.Math.toDegrees(cartographic.latitude),
+          longitude: normalizeLongitude(Cesium.Math.toDegrees(cartographic.longitude)),
+        };
+      };
+
       const clickHandler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
       clickHandler.setInputAction(
         (movement: Cesium.ScreenSpaceEventHandler.PositionedEvent) => {
@@ -149,6 +330,11 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
           if (placeId) {
             const place = places.find((p) => p.id === placeId) ?? null;
             onSelectPlace(place);
+            return;
+          }
+          if (modeRef.current === "map2d") {
+            const point = pickPoint(movement.position);
+            if (point) onMapClickRef.current?.(point);
           } else {
             onSelectPlace(null);
           }
@@ -156,17 +342,35 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
         Cesium.ScreenSpaceEventType.LEFT_CLICK,
       );
 
+      let lastCursorKey = "";
+      clickHandler.setInputAction(
+        (movement: Cesium.ScreenSpaceEventHandler.MotionEvent) => {
+          if (modeRef.current !== "map2d") return;
+          const point = pickPoint(movement.endPosition);
+          const key = point
+            ? point.latitude.toFixed(2) + "," + point.longitude.toFixed(2)
+            : "";
+          if (key === lastCursorKey) return;
+          lastCursorKey = key;
+          onCursorMoveRef.current?.(point);
+        },
+        Cesium.ScreenSpaceEventType.MOUSE_MOVE,
+      );
+
       viewerRef.current = viewer;
 
-      // Masque les marqueurs situés derrière l'horizon de Mars.
-      const scaledCamera = new Cesium.Cartesian3();
-      const scaledPoint = new Cesium.Cartesian3();
-      const scaledToPoint = new Cesium.Cartesian3();
-      // Pourcentage de zoom : 100 % = vue de départ (HOME_HEIGHT).
+      // Pourcentage de zoom : 100 % = vue de départ (3D) ou monde entier en largeur (2D).
       let lastZoomPercent = -1;
       const removeZoomWatch = viewer.scene.preRender.addEventListener(() => {
-        const height = Math.max(viewer.camera.positionCartographic.height, 1);
-        const percent = Math.max(1, Math.round((HOME_HEIGHT / height) * 100));
+        let percent: number;
+        if (viewer.scene.mode === Cesium.SceneMode.SCENE2D) {
+          const width = frustumWidth(viewer);
+          if (!(width > 0)) return;
+          percent = Math.max(1, Math.round((WORLD_WIDTH / width) * 100));
+        } else {
+          const height = Math.max(viewer.camera.positionCartographic.height, 1);
+          percent = Math.max(1, Math.round((HOME_HEIGHT / height) * 100));
+        }
         if (
           lastZoomPercent < 0 ||
           Math.abs(percent - lastZoomPercent) >= Math.max(1, lastZoomPercent * 0.01)
@@ -176,7 +380,17 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
         }
       });
 
+      // Masque les marqueurs situés derrière l'horizon de Mars (vue 3D seulement).
+      const scaledCamera = new Cesium.Cartesian3();
+      const scaledPoint = new Cesium.Cartesian3();
+      const scaledToPoint = new Cesium.Cartesian3();
       const removeOcclusion = viewer.scene.preRender.addEventListener(() => {
+        if (viewer.scene.mode !== Cesium.SceneMode.SCENE3D) {
+          entitiesByPlaceId.current.forEach((entity) => {
+            entity.show = true;
+          });
+          return;
+        }
         Cesium.Cartesian3.multiplyComponents(
           viewer.camera.positionWC,
           MARS_ELLIPSOID.oneOverRadii,
@@ -215,6 +429,9 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
         viewerRef.current = null;
         tilesetRef.current = null;
         reliefGlobeRef.current = null;
+        reliefMaterialRef.current = null;
+        mapLayersRef.current.clear();
+        measureEntitiesRef.current = [];
       };
       // Le viewer n'est créé qu'une fois : `places`/`onSelectPlace` sont
       // lus via les refs/closures ci-dessus, pas besoin de recréer le
@@ -276,10 +493,83 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
       });
     }, [selectedPlaceId]);
 
+    // Dessine le tracé de mesure (carte 2D) : points numérotés et ligne.
+    useEffect(() => {
+      const viewer = viewerRef.current;
+      if (!viewer) return;
+
+      measureEntitiesRef.current.forEach((entity) => viewer.entities.remove(entity));
+      measureEntitiesRef.current = [];
+
+      const points = measurePoints ?? [];
+      points.forEach((point, index) => {
+        measureEntitiesRef.current.push(
+          viewer.entities.add({
+            position: Cesium.Cartesian3.fromDegrees(
+              point.longitude,
+              point.latitude,
+              0,
+              MARS_ELLIPSOID,
+            ),
+            point: {
+              pixelSize: 9,
+              color: Cesium.Color.fromCssColorString("#ffd166"),
+              outlineColor: Cesium.Color.fromCssColorString("#0b0d12"),
+              outlineWidth: 2,
+              disableDepthTestDistance: Number.POSITIVE_INFINITY,
+            },
+            label: {
+              text: String(index + 1),
+              font: "bold 13px system-ui, sans-serif",
+              fillColor: Cesium.Color.fromCssColorString("#ffd166"),
+              outlineColor: Cesium.Color.fromCssColorString("#05060a"),
+              outlineWidth: 3,
+              style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+              verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+              pixelOffset: new Cesium.Cartesian2(0, -10),
+              disableDepthTestDistance: Number.POSITIVE_INFINITY,
+            },
+          }),
+        );
+      });
+
+      if (points.length >= 2) {
+        measureEntitiesRef.current.push(
+          viewer.entities.add({
+            polyline: {
+              positions: points.map((point) =>
+                Cesium.Cartesian3.fromDegrees(
+                  point.longitude,
+                  point.latitude,
+                  0,
+                  MARS_ELLIPSOID,
+                ),
+              ),
+              width: 3,
+              material: Cesium.Color.fromCssColorString("#ffd166"),
+              arcType: Cesium.ArcType.GEODESIC,
+            },
+          }),
+        );
+      }
+    }, [measurePoints]);
+
     useImperativeHandle(ref, () => ({
       flyToPlace(place: MarsPlace) {
         const viewer = viewerRef.current;
         if (!viewer) return;
+        if (viewer.scene.mode === Cesium.SceneMode.SCENE2D) {
+          viewer.camera.flyTo({
+            destination: Cesium.Rectangle.fromDegrees(
+              place.longitude - FLY_TO_2D_HALF_LON,
+              Math.max(-90, place.latitude - FLY_TO_2D_HALF_LAT),
+              place.longitude + FLY_TO_2D_HALF_LON,
+              Math.min(90, place.latitude + FLY_TO_2D_HALF_LAT),
+            ),
+            duration: 1.2,
+          });
+          return;
+        }
         viewer.camera.flyTo({
           destination: Cesium.Cartesian3.fromDegrees(
             place.longitude,
@@ -296,51 +586,43 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
       zoomIn() {
         const viewer = viewerRef.current;
         if (!viewer) return;
+        if (viewer.scene.mode === Cesium.SceneMode.SCENE2D) {
+          viewer.camera.zoomIn(frustumWidth(viewer) * 0.4);
+          return;
+        }
         viewer.camera.zoomIn(viewer.camera.positionCartographic.height * 0.4);
       },
       zoomOut() {
         const viewer = viewerRef.current;
         if (!viewer) return;
+        if (viewer.scene.mode === Cesium.SceneMode.SCENE2D) {
+          viewer.camera.zoomOut(frustumWidth(viewer) * 0.6);
+          return;
+        }
         viewer.camera.zoomOut(viewer.camera.positionCartographic.height * 0.6);
       },
       resetView() {
         const viewer = viewerRef.current;
         if (!viewer) return;
+        if (viewer.scene.mode === Cesium.SceneMode.SCENE2D) {
+          viewer.camera.flyTo({
+            destination: Cesium.Rectangle.fromDegrees(-180, -90, 180, 90),
+            duration: 1.0,
+          });
+          return;
+        }
         viewer.camera.flyTo({
           destination: Cesium.Cartesian3.fromDegrees(0, 0, HOME_HEIGHT, MARS_ELLIPSOID),
           duration: 1.5,
         });
       },
-      async setMode(mode: MarsViewMode) {
+      setMode: switchMode,
+      async setMapLayer(layer: MapLayerId) {
         const viewer = viewerRef.current;
         if (!viewer) return;
-        modeRef.current = mode;
-        if (mode === "relief" && !reliefGlobeRef.current) {
-          const provider = await createMolaTerrainProvider(MARS_ELLIPSOID);
-          if (viewer.isDestroyed()) return;
-          if (!reliefGlobeRef.current) {
-            const globe = new Cesium.Globe(MARS_ELLIPSOID);
-            globe.terrainProvider = provider;
-            globe.baseColor = Cesium.Color.fromCssColorString("#9a8069");
-            globe.enableLighting = false;
-            globe.material = createMolaReliefMaterial(viewer.scene);
-            viewer.scene.globe = globe;
-            reliefGlobeRef.current = globe;
-          }
-        }
-        if (tilesetRef.current) {
-          tilesetRef.current.show = modeRef.current === "globe";
-        }
-        if (reliefGlobeRef.current) {
-          reliefGlobeRef.current.show = modeRef.current === "relief";
-        }
-        viewer.scene.verticalExaggeration =
-          modeRef.current === "relief" ? RELIEF_EXAGGERATION : 1;
-        try {
-          await applyMarkerHeights();
-        } catch (error) {
-          console.error("Hauteur des marqueurs impossible :", error);
-        }
+        mapLayerRef.current = layer;
+        await ensureMapLayer(viewer, layer);
+        updateMapLayerVisibility();
       },
     }));
 
