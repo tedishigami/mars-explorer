@@ -137,6 +137,10 @@ export default function App() {
     globeRef.current?.flyToPlace(place);
   }
 
+  // Un pixel MOLA = 14,8 km. Quand il devient visible à l'écran, l'image est interpolée.
+  const dataPixelOnScreen = (window.innerWidth * (zoomPercent / 100)) / 1440;
+  const showInterpolationNote =
+    viewMode === "map2d" && mapLayer !== "viking" && dataPixelOnScreen >= 2;
   const showLegend = viewMode === "relief" || (viewMode === "map2d" && mapLayer === "topo");
   const legendNote =
     viewMode === "relief"
@@ -238,6 +242,13 @@ export default function App() {
           </div>
           <div className="relief-legend__note">{legendNote}</div>
         </aside>
+      )}
+
+      {showInterpolationNote && (
+        <div className="resolution-note" role="status">
+          Données MOLA : 1 pixel ≈ 14,8 km. À ce zoom, l'image est lissée par interpolation : elle
+          ne contient pas plus de détails.
+        </div>
       )}
 
       <footer className="credit">{MARS_IMAGERY_CREDIT}</footer>

@@ -473,3 +473,20 @@ body,
   font-weight: 600;
   color: #ffd166;
 }
+
+.resolution-note {
+  position: fixed;
+  left: 50%;
+  bottom: 28px;
+  transform: translateX(-50%);
+  z-index: 20;
+  max-width: min(520px, 60vw);
+  padding: 6px 10px;
+  background: rgba(11, 13, 18, 0.85);
+  border: 1px solid #3a3f4b;
+  border-radius: 8px;
+  color: #ffd166;
+  font: 12px system-ui, sans-serif;
+  text-align: center;
+  pointer-events: none;
+}

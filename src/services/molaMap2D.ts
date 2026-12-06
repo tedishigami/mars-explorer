@@ -80,43 +80,102 @@ function colorAt(height: number): [number, number, number] {
   return stops[stops.length - 1].rgb;
 }
 
-function valid(value: number, fallback: number): number {
-  return value === NODATA ? fallback : value;
+/** L'image est calculée à 2× la résolution des données, avec une interpolation douce. */
+const SUPERSAMPLE = 2;
+
+function cubic(p0: number, p1: number, p2: number, p3: number, t: number): number {
+  return (
+    p1 +
+    0.5 * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0)))
+  );
 }
 
-/** Génère l'image de la carte (1440×720 pixels) à partir du raster MOLA. */
+/** Hauteurs lissées (bicubique) sur une grille SUPERSAMPLE fois plus fine. NaN = pas de donnée. */
+function smoothHeights(grid: Int16Array): Float32Array {
+  const outW = WIDTH * SUPERSAMPLE;
+  const outH = HEIGHT * SUPERSAMPLE;
+  const out = new Float32Array(outW * outH);
+  const taps = new Float32Array(16);
+  const rows = new Float32Array(4);
+
+  for (let oy = 0; oy < outH; oy++) {
+    const v = (oy + 0.5) / SUPERSAMPLE - 0.5;
+    const r0 = Math.floor(v);
+    const ty = v - r0;
+    const nearestRow = Math.min(Math.max(Math.round(v), 0), HEIGHT - 1);
+
+    for (let ox = 0; ox < outW; ox++) {
+      const u = (ox + 0.5) / SUPERSAMPLE - 0.5;
+      const c0 = Math.floor(u);
+      const tx = u - c0;
+      const nearestCol = ((Math.round(u) % WIDTH) + WIDTH) % WIDTH;
+      const center = grid[nearestRow * WIDTH + nearestCol];
+      if (center === NODATA) {
+        out[oy * outW + ox] = NaN;
+        continue;
+      }
+      for (let j = 0; j < 4; j++) {
+        const row = Math.min(Math.max(r0 - 1 + j, 0), HEIGHT - 1);
+        for (let i = 0; i < 4; i++) {
+          const col = (((c0 - 1 + i) % WIDTH) + WIDTH) % WIDTH;
+          const h = grid[row * WIDTH + col];
+          taps[j * 4 + i] = h === NODATA ? center : h;
+        }
+      }
+      for (let j = 0; j < 4; j++) {
+        rows[j] = cubic(taps[j * 4], taps[j * 4 + 1], taps[j * 4 + 2], taps[j * 4 + 3], tx);
+      }
+      const value = cubic(rows[0], rows[1], rows[2], rows[3], ty);
+      // On évite les dépassements : le résultat reste entre les 4 valeurs voisines.
+      const low = Math.min(taps[5], taps[6], taps[9], taps[10]);
+      const high = Math.max(taps[5], taps[6], taps[9], taps[10]);
+      out[oy * outW + ox] = Math.min(Math.max(value, low), high);
+    }
+  }
+  return out;
+}
+
+/** Génère l'image de la carte à partir du raster MOLA, lissée à 2× la résolution des données. */
 export async function renderMolaMapBlob(kind: "topo" | "gray"): Promise<Blob> {
   const grid = await loadGrid();
+  const heights = smoothHeights(grid);
+  const outW = WIDTH * SUPERSAMPLE;
+  const outH = HEIGHT * SUPERSAMPLE;
+  const cellY = CELL_Y_M / SUPERSAMPLE;
+
   const canvas = document.createElement("canvas");
-  canvas.width = WIDTH;
-  canvas.height = HEIGHT;
+  canvas.width = outW;
+  canvas.height = outH;
   const context = canvas.getContext("2d");
   if (!context) throw new Error("Canvas 2D indisponible.");
-  const image = context.createImageData(WIDTH, HEIGHT);
+  const image = context.createImageData(outW, outH);
   const pixels = image.data;
 
   // Lumière du nord-ouest, à 45° au-dessus de l'horizon.
   const zenith = Math.PI / 4;
   const azimuth = (135 * Math.PI) / 180;
 
-  for (let row = 0; row < HEIGHT; row++) {
-    const latitude = ((90 - (row + 0.5) * 0.25) * Math.PI) / 180;
-    const cellX = Math.max(CELL_Y_M * Math.cos(latitude), CELL_Y_M * 0.05);
-    const here = row * WIDTH;
-    const north = Math.max(row - 1, 0) * WIDTH;
-    const south = Math.min(row + 1, HEIGHT - 1) * WIDTH;
+  const near = (value: number, fallback: number): number =>
+    Number.isNaN(value) ? fallback : value;
 
-    for (let col = 0; col < WIDTH; col++) {
-      const h = grid[here + col];
+  for (let row = 0; row < outH; row++) {
+    const latitude = ((90 - (row + 0.5) * (0.25 / SUPERSAMPLE)) * Math.PI) / 180;
+    const cellX = Math.max(cellY * Math.cos(latitude), cellY * 0.05);
+    const here = row * outW;
+    const north = Math.max(row - 1, 0) * outW;
+    const south = Math.min(row + 1, outH - 1) * outW;
+
+    for (let col = 0; col < outW; col++) {
+      const h = heights[here + col];
       const offset = (here + col) * 4;
-      if (h === NODATA) {
+      if (Number.isNaN(h)) {
         pixels[offset + 3] = 0;
         continue;
       }
-      const west = (col + WIDTH - 1) % WIDTH;
-      const east = (col + 1) % WIDTH;
-      const dzdx = (valid(grid[here + east], h) - valid(grid[here + west], h)) / (2 * cellX);
-      const dzdy = (valid(grid[south + col], h) - valid(grid[north + col], h)) / (2 * CELL_Y_M);
+      const west = (col + outW - 1) % outW;
+      const east = (col + 1) % outW;
+      const dzdx = (near(heights[here + east], h) - near(heights[here + west], h)) / (2 * cellX);
+      const dzdy = (near(heights[south + col], h) - near(heights[north + col], h)) / (2 * cellY);
       const slope = Math.atan(MAP_SHADE_EXAGGERATION * Math.hypot(dzdx, dzdy));
       const aspect = Math.atan2(dzdy, -dzdx);
       const shade = Math.max(
