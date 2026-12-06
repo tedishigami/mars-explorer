@@ -27,7 +27,7 @@ interface MarsGlobeProps {
   /** Appelé quand le zoom change (100 = vue de départ). */
   onZoomChange?: (percent: number) => void;
   /** Carte 2D : clic sur la carte (hors lieu). */
-  onMapClick?: (point: LatLon) => void;
+  onMapClick?: (point: LatLon, place?: MarsPlace) => void;
   /** Carte 2D : position du curseur (null quand il sort de la carte). */
   onCursorMove?: (point: LatLon | null) => void;
   /** Carte 2D : tracé de mesure à dessiner. */
@@ -68,6 +68,20 @@ function nextFrame(): Promise<void> {
 function frustumWidth(viewer: Cesium.Viewer): number {
   const frustum = viewer.camera.frustum as unknown as Cesium.OrthographicOffCenterFrustum;
   return (frustum.right ?? 0) - (frustum.left ?? 0);
+}
+
+/** Hauteur (en mètres) de la zone visible en mode 2D. */
+function frustumHeight(viewer: Cesium.Viewer): number {
+  const frustum = viewer.camera.frustum as unknown as Cesium.OrthographicOffCenterFrustum;
+  return (frustum.top ?? 0) - (frustum.bottom ?? 0);
+}
+
+/** Rectangle (en degrés) qui montre toute la carte 2D sans bord noir, centré sur l'équateur. */
+function fullMapRectangle(viewer: Cesium.Viewer): Cesium.Rectangle {
+  const aspect = viewer.canvas.clientWidth / Math.max(viewer.canvas.clientHeight, 1);
+  const lonSpan = Math.min(360, 180 * aspect);
+  const latSpan = lonSpan / aspect;
+  return Cesium.Rectangle.fromDegrees(-lonSpan / 2, -latSpan / 2, lonSpan / 2, latSpan / 2);
 }
 
 function setGlobeMaterial(globe: Cesium.Globe, material: Cesium.Material | undefined) {
@@ -231,7 +245,7 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
 
       if (wants2D && !was2D) {
         viewer.camera.setView({
-          destination: Cesium.Rectangle.fromDegrees(-180, -90, 180, 90),
+          destination: fullMapRectangle(viewer),
         });
       } else if (!wants2D && was2D) {
         viewer.camera.setView({
@@ -325,11 +339,20 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
       const clickHandler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
       clickHandler.setInputAction(
         (movement: Cesium.ScreenSpaceEventHandler.PositionedEvent) => {
-          const picked = viewer.scene.pick(movement.position);
+          // En 2D, on tolère un doigt imprécis autour du marqueur d'un lieu.
+          const pickSize = modeRef.current === "map2d" ? 28 : 3;
+          const picked = viewer.scene.pick(movement.position, pickSize, pickSize);
           const placeId: string | undefined = picked?.id?.properties?.placeId?.getValue();
           if (placeId) {
             const place = places.find((p) => p.id === placeId) ?? null;
             onSelectPlace(place);
+            if (place && modeRef.current === "map2d") {
+              // Coordonnées exactes du lieu (utilisées par la mesure de distance).
+              onMapClickRef.current?.(
+                { latitude: place.latitude, longitude: normalizeLongitude(place.longitude) },
+                place,
+              );
+            }
             return;
           }
           if (modeRef.current === "map2d") {
@@ -380,6 +403,37 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
         }
       });
 
+      // Carte 2D : on ne peut pas sortir de la carte (pas de bord noir autour).
+      const removeMapLimits = viewer.scene.preRender.addEventListener(() => {
+        if (viewer.scene.mode !== Cesium.SceneMode.SCENE2D || modeRef.current !== "map2d") return;
+        const width = frustumWidth(viewer);
+        const height = frustumHeight(viewer);
+        if (!(width > 0) || !(height > 0)) return;
+        const radius = MARS_ELLIPSOID.maximumRadius;
+        const scale = Math.min(1, (2 * Math.PI * radius) / width, (Math.PI * radius) / height);
+        const lonSpan = Cesium.Math.toDegrees((width * scale) / radius);
+        const latSpan = Cesium.Math.toDegrees((height * scale) / radius);
+        const position = viewer.camera.positionCartographic;
+        const lon = Cesium.Math.toDegrees(position.longitude);
+        const lat = Cesium.Math.toDegrees(position.latitude);
+        const clampedLon = Cesium.Math.clamp(lon, -180 + lonSpan / 2, 180 - lonSpan / 2);
+        const clampedLat = Cesium.Math.clamp(lat, -90 + latSpan / 2, 90 - latSpan / 2);
+        if (
+          scale < 0.9999 ||
+          Math.abs(clampedLon - lon) > 1e-4 ||
+          Math.abs(clampedLat - lat) > 1e-4
+        ) {
+          viewer.camera.setView({
+            destination: Cesium.Rectangle.fromDegrees(
+              clampedLon - lonSpan / 2,
+              clampedLat - latSpan / 2,
+              clampedLon + lonSpan / 2,
+              clampedLat + latSpan / 2,
+            ),
+          });
+        }
+      });
+
       // Masque les marqueurs situés derrière l'horizon de Mars (vue 3D seulement).
       const scaledCamera = new Cesium.Cartesian3();
       const scaledPoint = new Cesium.Cartesian3();
@@ -423,6 +477,7 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
 
       return () => {
         removeZoomWatch();
+        removeMapLimits();
         removeOcclusion();
         clickHandler.destroy();
         viewer.destroy();
@@ -606,7 +661,7 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
         if (!viewer) return;
         if (viewer.scene.mode === Cesium.SceneMode.SCENE2D) {
           viewer.camera.flyTo({
-            destination: Cesium.Rectangle.fromDegrees(-180, -90, 180, 90),
+            destination: fullMapRectangle(viewer),
             duration: 1.0,
           });
           return;

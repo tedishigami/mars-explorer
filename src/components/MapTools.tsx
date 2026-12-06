@@ -104,7 +104,7 @@ export default function MapTools({
                 {path.map((point, index) => (
                   <li key={point.id}>
                     <span>
-                      {formatLatLon(point)} · {formatElevation(point.elevation)}
+                      {point.name ? point.name + " · " : ""}{formatLatLon(point)} · {formatElevation(point.elevation)}
                       {index > 0 && (
                         <em> · +{formatDistance(surfaceDistance(path[index - 1], point))}</em>
                       )}

@@ -86,11 +86,11 @@ export default function App() {
     }
   }
 
-  function handleMapClick(point: LatLon) {
+  function handleMapClick(point: LatLon, place?: MarsPlace) {
     const id = measuring ? pointIdRef.current++ : null;
     setClicked({ point, elevation: null, loading: true });
     if (id !== null) {
-      setPath((previous) => [...previous, { id, ...point, elevation: null }]);
+      setPath((previous) => [...previous, { id, ...point, name: place?.name, elevation: null }]);
     }
     getMolaElevation(point.latitude, point.longitude)
       .catch(() => null)

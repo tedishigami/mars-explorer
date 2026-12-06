@@ -11,6 +11,8 @@ export interface LatLon {
 export interface MeasurePoint extends LatLon {
   id: number;
   elevation: number | null;
+  /** Nom du lieu si le point a été posé sur un lieu connu. */
+  name?: string;
 }
 
 /** Ramène une longitude dans l'intervalle −180 à +180. */
