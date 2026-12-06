@@ -11,7 +11,7 @@ import { MARS_IMAGERY_CREDIT } from "./services/marsImagery";
 import { getMolaElevation } from "./services/molaElevation";
 import { MAP_SHADE_EXAGGERATION, type MapLayerId } from "./services/molaMap2D";
 import { MOLA_RELIEF_STOPS, RELIEF_EXAGGERATION } from "./services/molaTerrain";
-import type { LatLon, MeasurePoint } from "./services/mapMeasure";
+import type { LatLon, MeasurePoint, RoutePoint } from "./services/mapMeasure";
 import type { MarsPlace } from "./types/place";
 import "./App.css";
 
@@ -108,6 +108,30 @@ export default function App() {
       });
   }
 
+  async function handleRoute(from: RoutePoint, to: RoutePoint) {
+    const idA = pointIdRef.current++;
+    const idB = pointIdRef.current++;
+    setMeasuring(false);
+    setPath([
+      { id: idA, ...from, elevation: null },
+      { id: idB, ...to, elevation: null },
+    ]);
+    globeRef.current?.fitPoints([from, to]);
+    const [elevationA, elevationB] = await Promise.all([
+      getMolaElevation(from.latitude, from.longitude).catch(() => null),
+      getMolaElevation(to.latitude, to.longitude).catch(() => null),
+    ]);
+    setPath((previous) =>
+      previous.map((item) =>
+        item.id === idA
+          ? { ...item, elevation: elevationA }
+          : item.id === idB
+            ? { ...item, elevation: elevationB }
+            : item,
+      ),
+    );
+  }
+
   function goToPlace(place: MarsPlace) {
     setSelectedPlace(place);
     globeRef.current?.flyToPlace(place);
@@ -157,6 +181,8 @@ export default function App() {
           onRemovePoint={(id) => setPath((previous) => previous.filter((item) => item.id !== id))}
           onUndo={() => setPath((previous) => previous.slice(0, -1))}
           onClear={() => setPath([])}
+          places={MARS_PLACES}
+          onRoute={handleRoute}
         />
       )}
 

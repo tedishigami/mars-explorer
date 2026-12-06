@@ -1,13 +1,16 @@
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
+import type { MarsPlace } from "../types/place";
 import { MAP_LAYERS, type MapLayerId } from "../services/molaMap2D";
 import {
   formatDistance,
   formatElevation,
   formatLatLon,
+  parseLocation,
   pathLength,
   surfaceDistance,
   type LatLon,
   type MeasurePoint,
+  type RoutePoint,
 } from "../services/mapMeasure";
 
 /** Dernier point touché sur la carte, avec son altitude MOLA. */
@@ -29,9 +32,11 @@ interface MapToolsProps {
   onRemovePoint: (id: number) => void;
   onUndo: () => void;
   onClear: () => void;
+  places: MarsPlace[];
+  onRoute: (from: RoutePoint, to: RoutePoint) => void;
 }
 
-/** Panneau d'outils de la carte 2D : couches, coordonnées, mesure de distance. */
+/** Panneau d'outils de la carte 2D : trajet, couches, coordonnées, mesure de distance. */
 export default function MapTools({
   layer,
   layerLoading,
@@ -44,9 +49,33 @@ export default function MapTools({
   onRemovePoint,
   onUndo,
   onClear,
+  places,
+  onRoute,
 }: MapToolsProps) {
   const [open, setOpen] = useState(true);
+  const [fromText, setFromText] = useState("");
+  const [toText, setToText] = useState("");
+  const [routeMessage, setRouteMessage] = useState<string | null>(null);
+  const [routeError, setRouteError] = useState(false);
   const layerNote = MAP_LAYERS.find((item) => item.id === layer)?.note ?? "";
+
+  function submitRoute(event: FormEvent) {
+    event.preventDefault();
+    const from = parseLocation(fromText, places);
+    const to = parseLocation(toText, places);
+    if (!from || !to) {
+      setRouteError(true);
+      setRouteMessage(
+        "Entrez pour chaque champ un lieu connu (ex. Jezero Crater) ou des coordonnées « latitude, longitude » (ex. 18.65, -133.8).",
+      );
+      return;
+    }
+    setRouteError(false);
+    setRouteMessage(
+      "Distance : " + formatDistance(surfaceDistance(from, to)) + " (ligne la plus courte à la surface).",
+    );
+    onRoute(from, to);
+  }
 
   return (
     <aside className="map-tools" aria-label="Outils de la carte">
@@ -56,6 +85,39 @@ export default function MapTools({
 
       {open && (
         <div className="map-tools__body">
+          <section>
+            <h3>Trajet</h3>
+            <form className="map-tools__route" onSubmit={submitRoute}>
+              <input
+                type="text"
+                list="mars-places-list"
+                value={fromText}
+                onChange={(e) => setFromText(e.target.value)}
+                placeholder="Départ (lieu ou latitude, longitude)"
+                aria-label="Départ"
+              />
+              <input
+                type="text"
+                list="mars-places-list"
+                value={toText}
+                onChange={(e) => setToText(e.target.value)}
+                placeholder="Arrivée (lieu ou latitude, longitude)"
+                aria-label="Arrivée"
+              />
+              <datalist id="mars-places-list">
+                {places.map((place) => (
+                  <option key={place.id} value={place.name} />
+                ))}
+              </datalist>
+              <button type="submit">Calculer la distance</button>
+            </form>
+            {routeMessage && (
+              <p className={routeError ? "map-tools__hint" : "map-tools__result"}>
+                {routeMessage}
+              </p>
+            )}
+          </section>
+
           <section>
             <h3>Couches</h3>
             <div className="map-tools__layers">
@@ -96,7 +158,7 @@ export default function MapTools({
               className={"map-tools__measure" + (measuring ? " is-active" : "")}
               onClick={onToggleMeasure}
             >
-              {measuring ? "Mesure activée : touchez la carte" : "Activer la mesure"}
+              {measuring ? "Mesure activée : touchez la carte ou un lieu" : "Activer la mesure"}
             </button>
 
             {path.length > 0 && (
@@ -104,7 +166,8 @@ export default function MapTools({
                 {path.map((point, index) => (
                   <li key={point.id}>
                     <span>
-                      {point.name ? point.name + " · " : ""}{formatLatLon(point)} · {formatElevation(point.elevation)}
+                      {point.name ? point.name + " · " : ""}
+                      {formatLatLon(point)} · {formatElevation(point.elevation)}
                       {index > 0 && (
                         <em> · +{formatDistance(surfaceDistance(path[index - 1], point))}</em>
                       )}

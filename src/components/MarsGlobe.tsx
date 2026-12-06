@@ -45,6 +45,7 @@ export interface MarsGlobeHandle {
   setMode: (mode: MarsViewMode) => Promise<void>;
   setMapLayer: (layer: MapLayerId) => Promise<void>;
   resetView: () => void;
+  fitPoints: (points: LatLon[]) => void;
 }
 
 /** Hauteur de caméra (mètres) utilisée quand on "arrive" sur un lieu. */
@@ -669,6 +670,23 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
         viewer.camera.flyTo({
           destination: Cesium.Cartesian3.fromDegrees(0, 0, HOME_HEIGHT, MARS_ELLIPSOID),
           duration: 1.5,
+        });
+      },
+      fitPoints(points: LatLon[]) {
+        const viewer = viewerRef.current;
+        if (!viewer || points.length === 0) return;
+        const lons = points.map((point) => point.longitude);
+        const lats = points.map((point) => point.latitude);
+        const padLon = Math.max((Math.max(...lons) - Math.min(...lons)) * 0.3, 4);
+        const padLat = Math.max((Math.max(...lats) - Math.min(...lats)) * 0.3, 3);
+        viewer.camera.flyTo({
+          destination: Cesium.Rectangle.fromDegrees(
+            Math.max(-180, Math.min(...lons) - padLon),
+            Math.max(-90, Math.min(...lats) - padLat),
+            Math.min(180, Math.max(...lons) + padLon),
+            Math.min(90, Math.max(...lats) + padLat),
+          ),
+          duration: 1.2,
         });
       },
       setMode: switchMode,

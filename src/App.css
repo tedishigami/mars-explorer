@@ -447,3 +447,29 @@ body,
   gap: 6px;
   margin: 6px 0;
 }
+
+.map-tools__route {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.map-tools__route input {
+  padding: 8px 10px;
+  border: 1px solid #3a3f4b;
+  background: rgba(30, 33, 42, 0.9);
+  color: #e8e4dd;
+  border-radius: 6px;
+  font-size: 16px;
+}
+.map-tools__route button {
+  padding: 8px 10px;
+  border: 0;
+  background: #e8734a;
+  color: #0b0d12;
+  border-radius: 6px;
+  font-weight: 600;
+}
+.map-tools__result {
+  font-weight: 600;
+  color: #ffd166;
+}

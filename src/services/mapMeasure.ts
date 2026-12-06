@@ -1,5 +1,6 @@
 import * as Cesium from "cesium";
 import { MARS_ELLIPSOID } from "./marsImagery";
+import type { MarsPlace } from "../types/place";
 
 /** Un point de la carte, en degrés (longitude positive vers l'est, de −180 à +180). */
 export interface LatLon {
@@ -50,4 +51,49 @@ export function formatLatLon(point: LatLon): string {
 
 export function formatElevation(elevation: number | null): string {
   return elevation === null ? "—" : Math.round(elevation).toLocaleString("fr-FR") + " m";
+}
+
+/** Un point de départ ou d'arrivée, éventuellement nommé. */
+export interface RoutePoint extends LatLon {
+  name?: string;
+}
+
+function simplify(text: string): string {
+  return text
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Comprend un nom de lieu connu ou des coordonnées « latitude, longitude »
+ * en degrés (l'est est positif ; les lettres N, S, E, O/W sont acceptées).
+ */
+export function parseLocation(text: string, places: MarsPlace[]): RoutePoint | null {
+  const wanted = simplify(text);
+  if (!wanted) return null;
+
+  const exact = places.find((place) => simplify(place.name) === wanted);
+  const partial = places.filter((place) => simplify(place.name).includes(wanted));
+  const place = exact ?? (partial.length === 1 ? partial[0] : undefined);
+  if (place) {
+    return {
+      latitude: place.latitude,
+      longitude: normalizeLongitude(place.longitude),
+      name: place.name,
+    };
+  }
+
+  const parts = text.match(/-?\d+(?:\.\d+)?\s*[NSEWOnsewo]?/g);
+  if (!parts || parts.length !== 2) return null;
+  const values = parts.map((part) => {
+    const value = parseFloat(part);
+    const letter = part.trim().slice(-1).toUpperCase();
+    return letter === "S" || letter === "W" || letter === "O" ? -Math.abs(value) : value;
+  });
+  const [latitude, longitude] = values;
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+  if (Math.abs(latitude) > 90 || Math.abs(longitude) > 360) return null;
+  return { latitude, longitude: normalizeLongitude(longitude) };
 }
