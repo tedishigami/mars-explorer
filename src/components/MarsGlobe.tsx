@@ -64,6 +64,9 @@ const FLY_TO_2D_HALF_LAT = 5;
 /** En carte 2D, les noms des lieux n'apparaissent qu'à partir de ce zoom (en %). */
 const LABELS_MIN_PERCENT_2D = 250;
 
+/** En carte 2D, les points des lieux n'apparaissent qu'à partir de ce zoom (en %). */
+const POINTS_MIN_PERCENT_2D = 150;
+
 function nextFrame(): Promise<void> {
   return new Promise((resolve) => requestAnimationFrame(() => resolve()));
 }
@@ -389,6 +392,7 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
       // Pourcentage de zoom : 100 % = vue de départ (3D) ou monde entier en largeur (2D).
       let lastZoomPercent = -1;
       let labelsVisible = true;
+      let pointsVisible = true;
       const removeZoomWatch = viewer.scene.preRender.addEventListener(() => {
         let percent: number;
         if (viewer.scene.mode === Cesium.SceneMode.SCENE2D) {
@@ -402,6 +406,8 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
         // Carte 2D dézoomée : on masque les noms des lieux pour ne pas surcharger la carte.
         const showLabels =
           viewer.scene.mode !== Cesium.SceneMode.SCENE2D || percent >= LABELS_MIN_PERCENT_2D;
+        pointsVisible =
+          viewer.scene.mode !== Cesium.SceneMode.SCENE2D || percent >= POINTS_MIN_PERCENT_2D;
         if (showLabels !== labelsVisible) {
           labelsVisible = showLabels;
           entitiesByPlaceId.current.forEach((entity) => {
@@ -455,7 +461,7 @@ const MarsGlobe = forwardRef<MarsGlobeHandle, MarsGlobeProps>(
       const removeOcclusion = viewer.scene.preRender.addEventListener(() => {
         if (viewer.scene.mode !== Cesium.SceneMode.SCENE3D) {
           entitiesByPlaceId.current.forEach((entity) => {
-            entity.show = true;
+            entity.show = pointsVisible;
           });
           return;
         }
